@@ -483,8 +483,8 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 // Idempotent requests (body-less GET/HEAD) are retried with capped
 // exponential backoff when the API answers 429/502/503/504, honoring a
 // server Retry-After when present; Client.NoRetry restores single-shot
-// semantics. Writes only retry documented pre-mutation erasure or Clerk
-// liveness failures.
+// semantics. Only the explicit pre-mutation erasure failure permits a write
+// retry. A generic 503 with Retry-After cannot establish that a write failed.
 //
 // Response bodies are buffered under the client's response-size cap
 // (Client.MaxResponseBytes, default DefaultMaxResponseBytes, REL-1): a body
@@ -557,9 +557,8 @@ func (c *Client) DoWithHeaders(ctx context.Context, method, path string, query u
 	route, _, _ := strings.Cut(path, "?")
 	readOnly := idempotentAttempt(method, data != nil)
 	erase := method == "POST" && route == "/api/v1/me/erase"
-	liveness := token != "" && !strings.HasPrefix(token, "cpt_") && PublicLivenessRoute(method, route)
 	retries := 0
-	if !c.NoRetry && (readOnly || erase || liveness) {
+	if !c.NoRetry && (readOnly || erase) {
 		retries = c.maxRetries()
 	}
 	for attempt := 0; ; attempt++ {
@@ -585,20 +584,14 @@ func (c *Client) DoWithHeaders(ctx context.Context, method, path string, query u
 			return fmt.Errorf("%s %s: read response: %w", method, path, err)
 		}
 
-		// Only retry writes on the documented pre-mutation failures.
 		transient := readOnly && retryableStatus(resp.StatusCode)
-		if resp.StatusCode == 503 && (erase || liveness) {
+		if erase && resp.StatusCode == http.StatusServiceUnavailable {
 			var failure struct {
-				Erased *bool `json:"erased"`
+				Erased *bool  `json:"erased"`
+				Error  string `json:"error"`
 			}
-			if erase {
-				transient = json.Unmarshal(respBody, &failure) == nil && failure.Erased != nil && !*failure.Erased
-			} else if !readOnly {
-				var rejection struct {
-					Error string `json:"error"`
-				}
-				transient = parseRetryAfterHeader(resp.Header.Get("Retry-After")) > 0 && json.Unmarshal(respBody, &rejection) == nil && rejection.Error != ""
-			}
+			transient = json.Unmarshal(respBody, &failure) == nil &&
+				failure.Erased != nil && !*failure.Erased && failure.Error != ""
 		}
 		if attempt < retries && transient {
 			wait := c.retryWait(resp.Header.Get("Retry-After"), attempt)

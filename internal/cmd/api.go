@@ -51,6 +51,7 @@ reaches the network.
 Public request flags omit developer credentials. Use --clerk-session for an
 end-user JWT from $CUPTHREAD_CLERK_SESSION. Attribute PUTs in this mode
 recover a token mismatch by linking the current token and retrying once.
+Pre-signed bodies require --sign-user-attrs for this recovery.
 Use --sign-user-attrs to generate a fresh signature on each payment attempt,
 including a single retry on replayed_signature. --no-retry disables recovery.
 
@@ -381,7 +382,10 @@ to the body without changing the signed values.`,
 			}
 			stamp := timestamp
 			if stamp == 0 {
-				stamp = time.Now().Unix()
+				stamp, err = nextSignatureTime(cmd.Context(), 0, raw["timestamp"])
+				if err != nil {
+					return err
+				}
 			}
 			canonical, signature, err := api.SignSDKAttributePayload(secret, api.SDKAttributePayload{
 				AppKey:    appKey,

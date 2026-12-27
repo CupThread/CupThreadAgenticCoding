@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +45,12 @@ func TestPublicWriteBackoff(t *testing.T) {
 		{"erase", "me/erase", `{"erased":false,"error":"temporarily unavailable"}`, 503, true},
 		{"nothing", "me/erase", `{"erased":false}`, 404, false},
 		{"unknown", "me/erase", `{"error":"proxy"}`, 503, false},
-		{"clerk", "feature-requests/fr/vote", `{"error":"unavailable"}`, 503, true},
+		{"ambiguous", "me/erase", `{"erased":false}`, 503, false},
+		{"completed", "me/erase", `{"erased":true,"error":"unavailable"}`, 503, false},
+		{"comments", "feature-requests/fr/comments", `{"error":"upstream unavailable"}`, 503, false},
+		{"create", "feature-requests", `{"error":"upstream unavailable"}`, 503, false},
+		{"vote", "feature-requests/fr/vote", `{"error":"unavailable"}`, 503, false},
+		{"subscribe", "public/apps/key/changelog/subscribe", `{"error":"unavailable"}`, 503, false},
 		{"locked", "public/apps/key/changelog/subscribe", `{"error":"locked"}`, 401, false},
 		{"unrelated", "feedback", `{"error":"unavailable"}`, 503, false},
 	} {
@@ -65,6 +72,12 @@ func TestPublicWriteBackoff(t *testing.T) {
 			var waits []time.Duration
 			c.Sleeper = func(d time.Duration) { waits = append(waits, d) }
 			err := c.Do(t.Context(), "POST", "/api/v1/"+tc.path, nil, map[string]string{"appKey": "app_test"}, nil)
+			if !tc.retry && tc.status == 503 {
+				var failure *APIError
+				if !errors.As(err, &failure) || failure.RetryAfter != 5*time.Second {
+					t.Fatalf("lost Retry-After: %v", err)
+				}
+			}
 			if tc.retry {
 				if err != nil || calls != 2 || len(waits) != 1 || waits[0] != 5*time.Second {
 					t.Fatalf("calls=%d waits=%v err=%v", calls, waits, err)
@@ -77,14 +90,24 @@ func TestPublicWriteBackoff(t *testing.T) {
 }
 
 func TestConsoleSessionNotices(t *testing.T) {
-	for _, wire := range []string{`{}`, `{"removalConflicts":[]}`, `{"removalConflicts":[{"workspaceId":"ws","invitationId":"inv"}],"removalConflictNotice":"removed"}`} {
+	for _, wire := range []string{`{}`, `{"removalConflicts":[]}`, `{"removalConflictNotice":"removed","removalConflicts":[{"invitationId":"inv","workspaceId":"ws"}]}`} {
 		var me MeResponse
 		if err := json.Unmarshal([]byte(wire), &me); err != nil {
 			t.Fatal(err)
 		}
 		got, err := json.Marshal(me.SessionNotices)
-		if err != nil || string(got) != wire {
-			t.Errorf("%s became %s (%v)", wire, got, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wantFields, gotFields map[string]any
+		if err := json.Unmarshal([]byte(wire), &wantFields); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(got, &gotFields); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(gotFields, wantFields) {
+			t.Errorf("%s became %s", wire, got)
 		}
 	}
 }

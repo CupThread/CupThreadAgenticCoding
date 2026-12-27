@@ -68,6 +68,25 @@ func (o publicRequestOptions) request(ctx context.Context, method, path, id stri
 	return err
 }
 
+// Wait for a real epoch second distinct from the input and last attempt.
+// Borrowing future seconds lets successive CLI runs exhaust both attempts
+// in the same second. A future-dated input must not force a long wait.
+func nextSignatureTime(ctx context.Context, previous int64, supplied json.RawMessage) (int64, error) {
+	var original float64
+	_ = json.Unmarshal(supplied, &original)
+	for {
+		now := time.Now()
+		if now.Unix() != previous && float64(now.Unix()) != original {
+			return now.Unix(), nil
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(now.Truncate(time.Second).Add(time.Second).Sub(now)):
+		}
+	}
+}
+
 // Keep raw requests byte-faithful unless signing was explicitly requested.
 // Only one recovery is allowed, even when the second PUT fails differently.
 func (o publicRequestOptions) putAttributes(ctx context.Context, c *api.Client, path, key string, headers map[string]string, body json.RawMessage, out *json.RawMessage) error {
@@ -93,10 +112,14 @@ func (o publicRequestOptions) putAttributes(ctx context.Context, c *api.Client, 
 			return err
 		}
 	}
+	originalTimestamp := raw["timestamp"]
 	var stamp int64
 	put := func() error {
 		if o.sign {
-			stamp = max(time.Now().Unix(), stamp+1)
+			stamp, err = nextSignatureTime(ctx, stamp, originalTimestamp)
+			if err != nil {
+				return err
+			}
 			_, sig, err := api.SignSDKAttributePayload(secret, api.SDKAttributePayload{AppKey: key, UserToken: token, Raw: raw, Timestamp: stamp})
 			if err != nil {
 				return err

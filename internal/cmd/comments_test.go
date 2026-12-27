@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -997,14 +998,14 @@ func TestCommentsListWalksAllPages(t *testing.T) {
 	if len(*seen) != 2 {
 		t.Fatalf("requests = %d, want 2 pages", len(*seen))
 	}
-	first, second := (*seen)[0], (*seen)[1]
-	if first.query != "appKey=key_live_x" {
-		t.Errorf("page 1 query = %q, want appKey (no cursor on the first page)", first.query)
-	}
-	if second.query != "appKey=key_live_x&cursor=cur_2" {
-		t.Errorf("page 2 query = %q, want the echoed cursor", second.query)
-	}
 	for i, req := range *seen {
+		want := url.Values{"appKey": {"key_live_x"}}
+		if i == 1 {
+			want.Set("cursor", "cur_2")
+		}
+		if got, err := url.ParseQuery(req.query); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("page %d query = %q, want %v (parse error %v)", i+1, req.query, want, err)
+		}
 		if req.appKey != "key_live_x" || req.userTok != "usr_1" {
 			t.Errorf("page %d headers X-App-Key=%q X-User-Token=%q, want both identity headers forwarded", i+1, req.appKey, req.userTok)
 		}

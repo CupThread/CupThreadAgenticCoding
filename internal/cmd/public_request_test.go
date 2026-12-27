@@ -3,12 +3,15 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/CupThread/CupThreadAgenticCoding/internal/api"
 )
@@ -130,5 +133,61 @@ func TestRejectedPublicSession(t *testing.T) {
 	out, err := runRoot(t, server.URL, "api", "request", "GET", "/api/v1/public/columns/test_key", "--clerk-session", "--json")
 	if err == nil || calls != 1 || !strings.Contains(out, clerkSessionHint) {
 		t.Fatalf("calls=%d out=%s err=%v", calls, out, err)
+	}
+}
+
+type signatureTransport func(*http.Request) (*http.Response, error)
+
+func (f signatureTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A virtual clock advances only when signing waits for a fresh epoch second.
+func TestResignSuppliedTimestamp(t *testing.T) {
+	t.Setenv(signingEnvSecret, "test-secret")
+	for _, offset := range []int64{0, 1, 298, 299, 3600} {
+		t.Run(fmt.Sprintf("offset_%d", offset), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const token = "12345678-1234-4123-8123-123456789abc"
+				now := time.Now().Unix()
+				supplied := now + offset
+				raw := map[string]json.RawMessage{"plan": json.RawMessage(`"plus"`)}
+				_, oldSig, err := api.SignSDKAttributePayload("test-secret", api.SDKAttributePayload{AppKey: "test_key", UserToken: token, Raw: raw, Timestamp: supplied})
+				if err != nil {
+					t.Fatal(err)
+				}
+				input := json.RawMessage(fmt.Sprintf(`{"plan":"plus","signature":%q,"timestamp":%d}`, oldSig, supplied))
+				client := api.New("https://example.invalid")
+				client.UserToken = token
+				seen := map[int64]bool{supplied: true}
+				signatures := map[string]bool{oldSig: true}
+				client.HTTP.Transport = signatureTransport(func(r *http.Request) (*http.Response, error) {
+					defer r.Body.Close()
+					var sent struct {
+						Timestamp int64
+						Signature string
+					}
+					if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+						return nil, err
+					}
+					if seen[sent.Timestamp] || signatures[sent.Signature] || sent.Timestamp < now || sent.Timestamp > time.Now().Unix() || sent.Timestamp > now+2 || sent.Signature == "" {
+						t.Fatalf("reused or stale signature at %d", sent.Timestamp)
+					}
+					seen[sent.Timestamp] = true
+					signatures[sent.Signature] = true
+					status, body := 200, `{}`
+					if len(seen) == 2 {
+						status, body = 409, `{"error":"used","code":"replayed_signature"}`
+					}
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})
+				opts := publicRequestOptions{sign: true}
+				var out json.RawMessage
+				if err := opts.putAttributes(t.Context(), client, "/api/v1/public/apps/test_key/user", "test_key", nil, input, &out); err != nil {
+					t.Fatal(err)
+				}
+				if len(seen) != 3 {
+					t.Fatalf("got %d attempts, want 2", len(seen)-1)
+				}
+			})
+		})
 	}
 }
