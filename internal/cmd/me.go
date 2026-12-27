@@ -26,6 +26,9 @@ func newMeCmd() *cobra.Command {
 				email += " (unverified)"
 			}
 			A.out.PrintfSafe("User: %s (%s)", orDash(email), me.ClerkUserID)
+			if me.RemovalConflictNotice != "" {
+				A.out.PrintfSafe("%s", me.RemovalConflictNotice)
+			}
 			owned := 0
 			rows := make([][]string, 0, len(me.Workspaces))
 			for _, entry := range me.Workspaces {

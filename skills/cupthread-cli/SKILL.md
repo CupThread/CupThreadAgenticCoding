@@ -127,10 +127,11 @@ successful (exit 0) mutation as a bug and report it.
   remembered until `auth logout`). OAuth token refresh and `logout --revoke` ignore the override and
   always target the credential's issuing server; a diverging override prints one stderr warning per
   invocation.
+- For public feature detail and comment GETs use `api request GET <path> --app-key <key>` or `comments list <id> --app-key <key>`. Public flags omit console credentials. Use `--user-token <uuid>` for anonymous identity and `--clerk-session` to read `CUPTHREAD_CLERK_SESSION` for this invocation only. Discard rejected sessions on 401.
+- For a user PUT with `--clerk-session`, a token mismatch triggers one link then one retry. For payment fields add `--sign-user-attrs` with `CUPTHREAD_SDK_SIGNING_SECRET` to sign every attempt, including one fresh attempt on `409 replayed_signature`. Raw signed bodies are never replayed. `--no-retry` disables recovery.
 - `--no-retry`: Disable automatic retry/backoff on transient failures. By default body-less GET requests
   that answer 429/502/503/504 are retried up to 3 times with capped exponential backoff (honoring
-  `Retry-After` when present), so a mid-batch blip no longer aborts a command; mutations (POST/PUT/
-  PATCH/DELETE) are always single-shot. Each retry logs one line to stderr (never stdout); `api request
+  `Retry-After` when present), so a mid-batch blip no longer aborts a command; writes stay single-shot except pre-mutation erase and Clerk liveness 503s and the explicit recovery below. Each retry logs one line to stderr (never stdout); `api request
   --json` error payloads add `"attempts"` when retries were exhausted. `$CUPTHREAD_NO_RETRY=1` is the
   env equivalent. Response bodies are buffered under a cap (10 MiB for API responses, 1 MiB for
   OAuth/token responses): a larger response fails immediately with a

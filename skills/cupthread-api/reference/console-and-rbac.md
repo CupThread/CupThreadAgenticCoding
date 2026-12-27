@@ -81,3 +81,7 @@ Contract:
 - Quote the response's `X-Request-Id` verbatim in bug reports and support requests so the exact request can be found server-side. The `cupthread` CLI does this for you: it sends `cli-<uuid>` per request and quotes the echoed value as `request-id=…` on errors (and on `api request` success lines).
 
 ---
+
+## Session invitation conflicts
+
+GET `/api/v1/console/me` always returns `removalConflicts`, an array of `{workspaceId: string, invitationId: string}` (empty when clear). An entry means owner removal blocked claiming a pending invitation. Display the accompanying `removalConflictNotice` string only for a nonempty list. POST `/api/v1/console/bootstrap` (200 or 201) omits both fields when clear. Accept absent fields from older servers.

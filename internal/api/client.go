@@ -198,7 +198,7 @@ type APIError struct {
 	Body json.RawMessage
 	// RetryAfter is the parsed Retry-After hint of the failing response
 	// (issue #435), populated by decodeResponse for every non-2xx: 0 means
-	// "no usable hint". Only the resource_protection 503 documents the
+	// "no usable hint". The resource_protection 503 documents the
 	// header today, but any response may carry it, so the field is
 	// unconditional. It is advisory — the caller applies its own pacing.
 	RetryAfter time.Duration
@@ -397,6 +397,9 @@ var unauthorizedHints = map[string]string{
 // and 403 AUTH-01 workspace RBAC denials. It returns "" when there is no
 // specific guidance.
 func (e *APIError) Hint() string {
+	if hint := e.publicHint(); hint != "" {
+		return hint
+	}
 	if e.RateLimited() {
 		return "too many requests from this client IP; wait before retrying and back off exponentially on repeated 429s"
 	}
@@ -480,8 +483,8 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 // Idempotent requests (body-less GET/HEAD) are retried with capped
 // exponential backoff when the API answers 429/502/503/504, honoring a
 // server Retry-After when present; Client.NoRetry restores single-shot
-// semantics. Mutations (POST/PUT/PATCH/DELETE) — including the OAuth
-// token/refresh POSTs — are always a single attempt.
+// semantics. Writes only retry documented pre-mutation erasure or Clerk
+// liveness failures.
 //
 // Response bodies are buffered under the client's response-size cap
 // (Client.MaxResponseBytes, default DefaultMaxResponseBytes, REL-1): a body
@@ -551,8 +554,12 @@ func (c *Client) DoWithHeaders(ctx context.Context, method, path string, query u
 		return req, nil
 	}
 
+	route, _, _ := strings.Cut(path, "?")
+	readOnly := idempotentAttempt(method, data != nil)
+	erase := method == "POST" && route == "/api/v1/me/erase"
+	liveness := token != "" && !strings.HasPrefix(token, "cpt_") && PublicLivenessRoute(method, route)
 	retries := 0
-	if !c.NoRetry && idempotentAttempt(method, data != nil) {
+	if !c.NoRetry && (readOnly || erase || liveness) {
 		retries = c.maxRetries()
 	}
 	for attempt := 0; ; attempt++ {
@@ -578,7 +585,22 @@ func (c *Client) DoWithHeaders(ctx context.Context, method, path string, query u
 			return fmt.Errorf("%s %s: read response: %w", method, path, err)
 		}
 
-		if attempt < retries && retryableStatus(resp.StatusCode) {
+		// Only retry writes on the documented pre-mutation failures.
+		transient := readOnly && retryableStatus(resp.StatusCode)
+		if resp.StatusCode == 503 && (erase || liveness) {
+			var failure struct {
+				Erased *bool `json:"erased"`
+			}
+			if erase {
+				transient = json.Unmarshal(respBody, &failure) == nil && failure.Erased != nil && !*failure.Erased
+			} else if !readOnly {
+				var rejection struct {
+					Error string `json:"error"`
+				}
+				transient = parseRetryAfterHeader(resp.Header.Get("Retry-After")) > 0 && json.Unmarshal(respBody, &rejection) == nil && rejection.Error != ""
+			}
+		}
+		if attempt < retries && transient {
 			wait := c.retryWait(resp.Header.Get("Retry-After"), attempt)
 			c.notifyRetry(method, path, resp.StatusCode, attempt+2, retries+1, wait)
 			if err := c.sleep(ctx, wait); err != nil {
@@ -591,8 +613,7 @@ func (c *Client) DoWithHeaders(ctx context.Context, method, path string, query u
 }
 
 // idempotentAttempt reports whether a request is safe to replay when the
-// server answers a transient failure: the scope is body-less GET/HEAD, so
-// mutations and every request carrying a body stay single-shot.
+// server answers a generic transient failure. Only body-less GET/HEAD qualify.
 func idempotentAttempt(method string, hasBody bool) bool {
 	return !hasBody && (method == http.MethodGet || method == http.MethodHead)
 }
@@ -824,8 +845,10 @@ func decodeResponse(method, path string, resp *http.Response, data []byte, out a
 			Code    string          `json:"code"`
 			Details json.RawMessage `json:"details"`
 		}
-		if json.Unmarshal(data, &parsed) == nil && parsed.Error != "" {
-			apiErr.Message = serverErrorText(parsed.Error)
+		if json.Unmarshal(data, &parsed) == nil {
+			if parsed.Error != "" {
+				apiErr.Message = serverErrorText(parsed.Error)
+			}
 			apiErr.Code = parsed.Code
 			apiErr.Details = parsed.Details
 		}
@@ -836,6 +859,9 @@ func decodeResponse(method, path string, resp *http.Response, data []byte, out a
 				return fmt.Errorf("tier limit: %w — %s", apiErr, hint)
 			}
 			return fmt.Errorf("tier limit: %w", apiErr)
+		}
+		if hint := apiErr.publicHint(); hint != "" {
+			return fmt.Errorf("%w — %s%s", apiErr, hint, retryAfterSuffix(apiErr.RetryAfter))
 		}
 		if apiErr.RateLimited() {
 			return fmt.Errorf("rate limited: %w — %s", apiErr, apiErr.Hint())
