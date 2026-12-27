@@ -43,7 +43,20 @@ type MeWorkspaceEntry struct {
 	Subscription *Subscription   `json:"subscription"`
 }
 
+type RemovalConflict struct {
+	WorkspaceID  string `json:"workspaceId"`
+	InvitationID string `json:"invitationId"`
+}
+
+// SessionNotices is shared by console/me and console/bootstrap. Preserve an
+// explicit empty array on me while omitting absent fields on bootstrap.
+type SessionNotices struct {
+	RemovalConflicts      []RemovalConflict `json:"removalConflicts,omitzero"`
+	RemovalConflictNotice string            `json:"removalConflictNotice,omitempty"`
+}
+
 type MeResponse struct {
+	SessionNotices
 	ClerkUserID string  `json:"clerkUserId"`
 	Email       *string `json:"email"`
 	// EmailVerified reports whether the identity has at least one

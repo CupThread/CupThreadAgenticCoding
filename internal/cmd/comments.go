@@ -380,9 +380,12 @@ disabled answer 401.`,
 			}
 			client := publicClient(A)
 			resp, err := fetchCommentThread(func(cursor string) (*api.ListCommentsResponse, error) {
-				var q url.Values
+				q := url.Values{}
+				if appKey != "" {
+					q.Set("appKey", appKey)
+				}
 				if cursor != "" {
-					q = url.Values{"cursor": {cursor}}
+					q.Set("cursor", cursor)
 				}
 				var page api.ListCommentsResponse
 				if err := client.DoWithHeaders(cmd.Context(), "GET", path, q, headers, nil, &page); err != nil {
@@ -413,7 +416,7 @@ disabled answer 401.`,
 			return nil
 		},
 	}
-	list.Flags().StringVar(&appKey, "app-key", "", "Client App Key header (X-App-Key)")
+	list.Flags().StringVar(&appKey, "app-key", "", "Portal scope (appKey query and X-App-Key header)")
 	list.Flags().StringVar(&userToken, "user-token", "", "User device token header (X-User-Token)")
 	return list
 }

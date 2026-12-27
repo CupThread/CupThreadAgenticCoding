@@ -117,3 +117,9 @@ Client contract:
 - **Never cache the degraded response** — `no-store` is on the response, and clients must not persist the 503 body or treat it as the asset's state.
 - **Image-displaying clients** should poll the signal (~30 s cadence) and, while it reports `true`, render a local accessible placeholder for optional managed images (assets under `<PUBLIC_BASE_URL>/api/v1/files/…`) without requesting them; restore normal loading when it clears. An unreachable or invalid signal answer fails closed: assume `true` until a valid response arrives. Essential, non-image content is unaffected.
 - The signal is informational and does not guarantee a spending cap; do not use it for billing decisions.
+
+## Public session checks and portal scope
+
+Optional Clerk JWTs undergo account checks on feature list/create/detail, comment reads and writes, vote/unvote, changelog reads and subscriptions, columns and versions. A banned, locked or deleted account returns terminal `401`. Discard the session and require sign-in. A server credential failure returns `503`. Honor `Retry-After` with backoff. Requests without Authorization keep existing anonymous behavior.
+
+For GET `/api/v1/feature-requests/{id}` and its `/comments` thread, pass the portal’s optional `appKey` query parameter on every page. Anonymous caches are partitioned by appKey. A foreign ID receives the same `404 {"error":"Feature request not found"}` as missing or unapproved requests. Omission preserves legacy deep links and response shapes.

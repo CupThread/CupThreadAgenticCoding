@@ -49,7 +49,8 @@ Explicitly binds an authenticated end-user identity to an anonymous profile (Ope
 
 Linking semantics:
 
-- No profile exists for (`appKey`, `X-User-Token`) yet → one is created already bound to the authenticated identity and marked confirmed. There is **no** `404` for a missing profile — `404` is reserved for an unknown `appKey` **or** an app with public surfaces disabled, which answers the same byte-identical `404 {"error": "App not found"}` (uniform-404 existence hiding, issue #253): a disabled app never creates the profile and never distinguishes itself from a bogus `appKey`.
+- If the account already has a profile, linking a fresh token rebinds it. If that token owns an anonymous profile, one transaction merges its votes, requests, attributes, changelog subscriptions and ship-notify consents into the account profile, rebinds the survivor and deletes the anonymous row. One vote survives per request, preferring a `clerk:<sub>` ballot. Repeating the link returns `200`.
+- No profile exists for (`appKey`, `X-User-Token`) and the account has no profile yet → one is created already bound to the authenticated identity and marked confirmed. There is **no** `404` for a missing profile — `404` is reserved for an unknown `appKey` **or** an app with public surfaces disabled, which answers the same byte-identical `404 {"error": "App not found"}` (uniform-404 existence hiding, issue #253): a disabled app never creates the profile and never distinguishes itself from a bogus `appKey`.
 - An **anonymous** row (created earlier by voting/feedback with only `X-User-Token`, no Clerk binding) is claimed by the authenticated user and marked confirmed — this is the recovery path for unclaimed profiles.
 - A row already bound to the **same** Clerk user resolves idempotently with `200` (the binding is re-confirmed).
 - A row already bound to a **different** Clerk user is never hijacked: `409 already_linked`, deterministic — never retry automatically.
@@ -106,12 +107,15 @@ Everything else — `http:`, `javascript:`, `data:`, relative or protocol-relati
 - Stored PII is cleared: display name, email, the Clerk link, end-user attributes, and IP/user agent on feedback submissions matching the profile's email.
 - Feature requests, votes, and comment attribution are anonymized; changelog subscriptions of the identity are removed. Feedback content and vote counts are preserved without personal attribution.
 
+With Clerk authentication the server also scrubs this app’s Clerk-keyed comments, votes and upload sessions plus feedback reporter and feature requester PII, changelog subscriptions and delivery ledger rows, and ship-notification consents keyed by Clerk-verified emails. This works even without a linked profile.
+
 | Status | When | Body |
 |---|---|---|
-| `200` | Profile erased | `{"erased": true, "endUserId": "…"}` |
+| `503` | Verified-email lookup failed before mutation. Retry after `Retry-After: 5` | `{"erased":false,"error":"Erasure is temporarily unavailable; please retry"}` |
+| `200` | Erased. Omit `endUserId` for profileless erasure | `{"erased": true, "endUserId": "…"}` |
 | `400` | Missing/empty `appKey` in the body | `{"error": "appKey is required"}` |
 | `401` | Neither a valid `X-User-Token` header nor a Clerk session was presented | `{"error": "Authentication required"}` |
-| `404` | Unknown `appKey`, no profile for this identity, or already erased (replay) | `{"erased": false, "error": "No profile found for this identity"}` |
+| `404` | Unknown `appKey`, no matching data, or already erased (replay) | `{"erased": false, "error": "No profile found for this identity"}` |
 | `429` | Rate limited (per-IP or per-token) | see below |
 
 Rate limiting is two-layered. First the shared **per-IP** public-submit budget (10 requests / 60 s): `429 {"error": "Too many submissions. Please try again shortly."}` — note this check runs **before** authentication, so even unauthenticated probes consume the IP budget. Then a **per-token** erasure budget for anonymous callers (the same limiter keyed by the token): `429 {"error": "Too many erasure requests for this token. Please try again shortly."}`.

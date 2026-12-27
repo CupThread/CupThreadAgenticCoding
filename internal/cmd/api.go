@@ -26,6 +26,7 @@ func newAPICmd() *cobra.Command {
 
 func newAPIRequestCmd() *cobra.Command {
 	var inputPath string
+	var opts publicRequestOptions
 	req := &cobra.Command{
 		Use:   "request <METHOD> <path>",
 		Short: "Perform a raw authenticated API request",
@@ -37,7 +38,7 @@ Path must start with "/" and is appended to the base URL, e.g.
 Authentication, the X-Workspace-Id header (when a workspace is resolved) and
 JSON output are handled the same as the high-level commands. Pass a JSON body
 with --input (a file path, curl-style "@path", or "-" / "@" for stdin); the
-body is sent byte-for-byte as given, so JSON numbers keep full precision
+body is sent byte-for-byte as given unless --sign-user-attrs is enabled, so JSON numbers keep full precision
 (issue #75). This is the escape hatch for endpoints the CLI does not wrap yet.
 
 The body is capped locally at the server's request-body limits (SEC-36):
@@ -46,6 +47,13 @@ family plus the propose/comment/vote/feedback, me/link, me/erase, and
 uploads/sessions routes. Larger input fails in-process with input_too_large
 before anything is sent — no partial read of a huge file or pipe ever
 reaches the network.
+
+Public request flags omit developer credentials. Use --clerk-session for an
+end-user JWT from $CUPTHREAD_CLERK_SESSION. Attribute PUTs in this mode
+recover a token mismatch by linking the current token and retrying once.
+Pre-signed bodies require --sign-user-attrs for this recovery.
+Use --sign-user-attrs to generate a fresh signature on each payment attempt,
+including a single retry on replayed_signature. --no-retry disables recovery.
 
 Every invocation sends an X-Request-Id correlation header (cli-<uuid>); the
 API echoes it on the response and CLI errors quote it as request-id=… —
@@ -79,8 +87,7 @@ include that value in bug reports and support requests.`,
 			// shown below is always the one the server logged.
 			requestID := api.NewRequestID()
 			var raw json.RawMessage
-			err := A.client.DoWithHeaders(cmd.Context(), method, path, nil,
-				map[string]string{"X-Request-Id": requestID}, body, &raw)
+			err := opts.request(cmd.Context(), method, path, requestID, body, &raw)
 			if err != nil {
 				// Surface structured API errors as a machine-readable payload
 				// on stdout, but still return the error so the process exits
@@ -98,10 +105,9 @@ include that value in bug reports and support requests.`,
 					if apiErr.RequestID != "" {
 						payload["requestId"] = apiErr.RequestID
 					}
-					// Present only when the transient-failure retry loop ran
-					// and still failed, so agents can tell exhausted retries
-					// (429/502/503/504 on idempotent requests) from a plain
-					// single-shot failure.
+					if apiErr.RetryableUpload() {
+						payload["retryable"] = true
+					}
 					if apiErr.Attempts > 1 {
 						payload["attempts"] = apiErr.Attempts
 					}
@@ -117,7 +123,10 @@ include that value in bug reports and support requests.`,
 						}
 						payload["retryAfterSeconds"] = seconds
 					}
-					if hint := apiErr.Hint(); hint != "" {
+					route, _, _ := strings.Cut(path, "?")
+					if opts.clerk && apiErr.Unauthorized() && api.PublicLivenessRoute(method, route) {
+						payload["hint"] = clerkSessionHint
+					} else if hint := apiErr.Hint(); hint != "" {
 						payload["hint"] = hint
 					}
 					// Validation failures carry the server's field-level
@@ -157,6 +166,10 @@ include that value in bug reports and support requests.`,
 		},
 	}
 	req.Flags().StringVar(&inputPath, "input", "", "JSON request body: file path, \"@path\", or \"-\"/\"@\" for stdin; max 1 MB, 256 KB on public-intake routes")
+	req.Flags().StringVar(&opts.appKey, "app-key", "", "Scope a public feature detail or comments GET to a portal")
+	req.Flags().StringVar(&opts.userToken, "user-token", "", "Send X-User-Token instead of console credentials on public requests")
+	req.Flags().BoolVar(&opts.clerk, "clerk-session", false, "Use $CUPTHREAD_CLERK_SESSION instead of console credentials on public requests")
+	req.Flags().BoolVar(&opts.sign, "sign-user-attrs", false, "Sign each user PUT attempt using $CUPTHREAD_SDK_SIGNING_SECRET")
 	return req
 }
 
@@ -321,6 +334,7 @@ inline --secret value still works but lands in shell history and is visible
 via ps — prefer stdin or the env var. --secret and --input cannot both read
 stdin in the same invocation.
 
+Each signed payment payload is single-use. Sign again with a new timestamp for every retry.
 The server rejects timestamps more than ±300 seconds from its clock, so send
 the signed body promptly: add the returned "signature" and "timestamp" fields
 to the body without changing the signed values.`,
@@ -368,7 +382,10 @@ to the body without changing the signed values.`,
 			}
 			stamp := timestamp
 			if stamp == 0 {
-				stamp = time.Now().Unix()
+				stamp, err = nextSignatureTime(cmd.Context(), 0, raw["timestamp"])
+				if err != nil {
+					return err
+				}
 			}
 			canonical, signature, err := api.SignSDKAttributePayload(secret, api.SDKAttributePayload{
 				AppKey:    appKey,
